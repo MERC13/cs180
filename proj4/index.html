@@ -24,14 +24,17 @@
     <span class="eyebrow accent">Project 4</span>
     <h1>Image Warping and Mosaicing</h1>
     <p class="intro">
-      Part A. Photos taken by rotating the camera are related by homographies, so a handful of
-      point correspondences is enough to line them up. This part recovers those homographies by least
-      squares, writes two inverse warps from scratch (nearest neighbor and bilinear), rectifies flat
-      objects photographed at an angle, and stitches three sets of photos into blended mosaics.
+      Photos taken by rotating the camera are related by homographies, so a handful of
+      point correspondences is enough to line them up. Part A picks those correspondences by hand,
+      recovers the homographies by least squares, writes two inverse warps from scratch (nearest neighbor
+      and bilinear), rectifies flat objects photographed at an angle, and stitches three sets of photos
+      into blended mosaics. Part B removes the hand-picking: Harris corners, adaptive non-maximal
+      suppression, normalized patch descriptors, ratio-test matching and 4-point RANSAC find the
+      correspondences automatically, and the same three mosaics are stitched again for comparison.
     </p>
     <div class="meta">
       <span class="eyebrow">CS 180 &middot; Fall 2026</span>
-      <span class="eyebrow">Part A</span>
+      <span class="eyebrow">Parts A &amp; B</span>
     </div>
   </section>
 
@@ -42,6 +45,27 @@
     <a href="#a-warp">A.3 Warp &amp; Rectify</a>
     <a href="#a-mosaic">A.4 Mosaics</a>
   </nav>
+  <nav class="toc">
+    <span class="eyebrow accent">Part B</span>
+    <a href="#b-corners">B.1 Harris &amp; ANMS</a>
+    <a href="#b-descriptors">B.2 Descriptors</a>
+    <a href="#b-matching">B.3 Matching</a>
+    <a href="#b-ransac">B.4 RANSAC</a>
+    <a href="#b-mosaics">B.4 Mosaics</a>
+    <a href="#takeaway">Reflection</a>
+  </nav>
+
+  <!-- ===================================================== PART A ===== -->
+
+  <section class="section part-head" id="part-a">
+    <span class="eyebrow accent">Part A</span>
+    <h2>Image Warping and Mosaicing</h2>
+    <p class="section-intro">
+      Everything in this half starts from correspondences I clicked by hand: for each pair of
+      frames, six to nine points on the same physical features. From those points come the homographies,
+      the warps and finally the blended mosaics, which Part B reproduces without any clicking.
+    </p>
+  </section>
 
   <section class="section" id="a-shoot">
     <span class="eyebrow">Part A &middot; A.1</span>
@@ -539,6 +563,411 @@ result = low_blend + np.choose(winner[..., None], highs)</code></pre>
     <p class="fallback-link">
       Project handout and starter notes by the CS&nbsp;180 staff:
       <a href="https://cal-cs180.github.io/fa26/hw/proj3/partA.html" target="_blank" rel="noopener">Image Warping and Mosaicing, Part A</a>.
+    </p>
+  </section>
+
+  <!-- ===================================================== PART B ===== -->
+
+  <section class="section part-head" id="part-b">
+    <span class="eyebrow accent">Part B</span>
+    <h2>Feature Matching for Autostitching</h2>
+    <p class="section-intro">
+      Clicking correspondences is slow, and the result depends on how carefully I clicked. This half
+      finds them automatically, following a simplified version of Brown, Szeliski and Winder&rsquo;s
+      &ldquo;Multi-Image Matching using Multi-Scale Oriented Patches&rdquo;: detect corners, keep a
+      well-spread subset, describe each by a small normalized patch, match the patches between frames, and
+      let RANSAC throw out the matches that are wrong. The resulting homographies go into the same
+      warping and blending code as Part A.
+    </p>
+
+    <div class="table-wrap">
+      <table class="data">
+        <tr><th>Stage</th><th>Settings</th></tr>
+        <tr><td>Harris corners (B.1)</td><td><code>corner_harris</code>, &sigma;&nbsp;=&nbsp;1; every local maximum is a candidate; 20-pixel border discarded</td></tr>
+        <tr><td>ANMS (B.1)</td><td>500 points, <var>c</var><sub>robust</sub>&nbsp;=&nbsp;0.9; for the full-size frames in B.4, run on the 5,000 strongest corners</td></tr>
+        <tr><td>Descriptors (B.2)</td><td>8&times;8 samples, spacing 5 px (a 40&times;40 window), Gaussian blur &sigma;&nbsp;=&nbsp;1, bias/gain normalized</td></tr>
+        <tr><td>Matching (B.3)</td><td>Nearest neighbor in descriptor space; ratio test on squared distances, 1-NN&nbsp;/&nbsp;2-NN&nbsp;&lt;&nbsp;0.7</td></tr>
+        <tr><td>RANSAC (B.4)</td><td>2,000 iterations of 4 random matches; inlier if reprojection error &lt;&nbsp;2&nbsp;px; least-squares refit on the largest inlier set</td></tr>
+      </table>
+    </div>
+    <p>
+      B.1&ndash;B.3 are illustrated on the 800&times;600 copies of the gateway frames shown at the top of
+      the page. B.4 runs on the full 1024&times;768 frames, the same ones Part A used, so that its
+      homographies can be compared directly with the hand-picked ones.
+    </p>
+  </section>
+
+  <section class="section" id="b-corners">
+    <span class="eyebrow">Part B &middot; B.1</span>
+    <h2>Harris Corners and ANMS</h2>
+    <p class="section-intro">
+      A good feature is a point that can be found again in another photo: somewhere the image changes in
+      every direction, i.e. a corner. The Harris detector scores every pixel by how much a small window
+      around it changes when shifted, and every local maximum of that score is a candidate corner.
+    </p>
+
+    <p>
+      On the 800&times;600 gateway_middle frame that gives 9,389 corners (left, below) &mdash; far too many
+      to match, and most of them weak. Keeping the 500 with the highest Harris response (middle) is the
+      obvious fix, but strong corners cluster: they pile up on the lettering, the window mullions and the
+      busy street scene, and leave the smooth soffit and the paving nearly empty. Only 37 of the 48
+      100&times;100-pixel cells of the image get a point. A homography fitted to clustered points is
+      poorly constrained everywhere else, so the spread matters as much as the strength.
+    </p>
+
+    <p>
+      <strong>Adaptive non-maximal suppression</strong> trades a little strength for spread. Each corner
+      gets a suppression radius: the distance to the nearest corner that is clearly stronger than it.
+      Corners are then kept in order of decreasing radius. A strong corner far from anything stronger keeps
+      a large radius; a corner sitting next to a stronger one gets a tiny radius and is dropped.
+    </p>
+
+    <div class="equation">
+      <var>r</var><sub><var>i</var></sub> = min<sub><var>j</var></sub> &#8214;<var>x</var><sub><var>i</var></sub> &minus; <var>x</var><sub><var>j</var></sub>&#8214;
+      &emsp; over all <var>j</var> with &emsp; <var>f</var>(<var>x</var><sub><var>i</var></sub>) &lt; <var>c</var><sub>robust</sub>&thinsp;<var>f</var>(<var>x</var><sub><var>j</var></sub>),
+      &emsp; <var>c</var><sub>robust</sub> = 0.9
+    </div>
+
+    <pre class="code-block"><code>responses = h[coords[0], coords[1]]
+distances = dist2(coords.T, coords.T)               # squared pairwise distances
+radii = np.full(len(responses), np.inf)
+for i, response in enumerate(responses):
+    stronger = responses > c_robust * response      # clearly stronger corners
+    stronger[i] = False
+    if np.any(stronger):
+        radii[i] = np.min(distances[i, stronger])
+selected = np.argsort(radii)[::-1][:max_points]     # largest radii first</code></pre>
+
+    <figure class="feature lg">
+      <img src="out/b1_corners.jpg" alt="Three copies of the gateway_middle frame with red dots. Left: 9,389 Harris corners covering almost the entire image. Middle: the 500 strongest, clustered on the lettering, window frames and street scene, with the soffit and paving nearly empty. Right: 500 ANMS points spread evenly over the whole frame, including the soffit and the paving.">
+      <figcaption>gateway_middle. Left: every Harris corner. Middle: the 500 strongest, without ANMS. Right: 500 corners chosen by ANMS.</figcaption>
+    </figure>
+
+    <p>
+      With ANMS (right) every one of the 48 cells has a point, and the 500th point kept has a radius of
+      12&nbsp;px: every selected corner is at least 12&nbsp;px from any corner that is clearly stronger than it.
+    </p>
+
+    <div class="reflection">
+      <p>
+        The full-size frames used in B.4 have 15,000&ndash;18,000 Harris corners each, and there ANMS needs a
+        guard: I first keep the 5,000 strongest corners and run ANMS on those. Without that step, very weak
+        corners in nearly flat regions (the smooth ceiling of the atrium, for instance) have no stronger
+        corner nearby, get large radii, and win places in the 500 &mdash; and their descriptors are mostly
+        noise, so they do not match. In my tests on the inner atrium, dropping the cap left RANSAC with
+        19 inliers for inner_left instead of 35, all in one horizontal band of the image, and the
+        resulting mosaic visibly broke the railings above and below that band.
+      </p>
+    </div>
+  </section>
+
+  <section class="section" id="b-descriptors">
+    <span class="eyebrow">Part B &middot; B.2</span>
+    <h2>Feature Descriptors</h2>
+    <p class="section-intro">
+      To compare corners between photos, each one is summarized by the image around it. Raw pixels are too
+      sensitive &mdash; a one-pixel misplacement or a slight change in exposure changes them all &mdash; so the
+      descriptor is a small, blurred and normalized sample of a larger window.
+    </p>
+
+    <ol class="steps">
+      <li><strong>Blur.</strong> Gaussian blur with &sigma;&nbsp;=&nbsp;1 on the grayscale image, so that
+        sampling every fifth pixel does not alias.</li>
+      <li><strong>Sample.</strong> An 8&times;8 grid centered on the corner, 5&nbsp;px apart, covering a
+        40&times;40 window. Sampling sparsely over a large window makes the descriptor depend on the
+        overall structure around the corner, not on its exact pixel position.</li>
+      <li><strong>Normalize.</strong> Subtract the mean and divide by the standard deviation of the 64
+        values (bias/gain normalization), so a brighter or higher-contrast copy of the same patch gives the
+        same descriptor.</li>
+    </ol>
+
+    <div class="equation">
+      <var>d</var> = (<var>p</var> &minus; <var>&mu;</var><sub><var>p</var></sub>) / <var>&sigma;</var><sub><var>p</var></sub>,
+      &emsp; <var>p</var> &isin; &#8477;<sup>64</sup> the sampled 8&times;8 patch
+    </div>
+
+    <figure class="feature lg">
+      <img src="out/b2_descriptors.jpg" alt="Left: the gateway_middle frame with six numbered yellow squares marking 40-by-40-pixel windows around detected corners, on the lettering, window frames, a light fixture, the street scene and the soffit. Right: for each of the six, the blurred window on top and its 8-by-8 normalized descriptor below, a coarse grayscale grid that preserves the window's main light and dark regions.">
+      <figcaption>Six of the 500 features from gateway_middle. Top row: the blurred 40&times;40 window. Bottom row: the 8&times;8 normalized descriptor sampled from it.</figcaption>
+    </figure>
+
+    <p>
+      Each descriptor keeps the coarse layout of its window &mdash; the bright light fixture in 2, the
+      mullion in 3 and 6, the change in brightness from top to bottom in 5 &mdash; while the exact pixel values are gone.
+      After normalization every descriptor has mean 0 and standard deviation 1, so the high-contrast
+      lettering in 1 and the faint soffit in 5 are on the same scale. All 500 corners give a descriptor:
+      the window reaches 17.5&nbsp;px from its center, less than the 20&nbsp;px border that the corner
+      detector discards.
+    </p>
+
+    <div class="reflection">
+      <p>
+        These descriptors are axis-aligned and single-scale, unlike the oriented, multi-scale patches in the
+        paper. That is enough here because the frames in each set come from one standpoint with the camera
+        held level, so a feature has about the same size and orientation in every frame. Rolling the camera,
+        or zooming between shots, would break the matching.
+      </p>
+    </div>
+  </section>
+
+  <section class="section" id="b-matching">
+    <span class="eyebrow">Part B &middot; B.3</span>
+    <h2>Feature Matching</h2>
+    <p class="section-intro">
+      Every descriptor in one frame is compared with every descriptor in the other by squared Euclidean
+      distance, and its nearest neighbor is a candidate match. Most candidates are wrong: many features have
+      no partner at all, because they lie outside the overlap, and the building repeats the same window
+      frame dozens of times.
+    </p>
+
+    <p>
+      <strong>Lowe&rsquo;s ratio test</strong> keeps a match only if the nearest neighbor is much closer than
+      the second nearest. A correct match is usually unique, so its best distance is far below its second
+      best; a feature with no true partner, or one of many identical window corners, has several neighbors at
+      about the same distance. I threshold the ratio of the two squared distances at 0.7 (about 0.84 on
+      plain distances).
+    </p>
+
+    <pre class="code-block"><code>distances = dist2(features1, features2)
+sorted_dists = np.sort(distances, axis=1)
+ratios = sorted_dists[:, 0] / (sorted_dists[:, 1] + 1e-12)   # 1-NN / 2-NN
+valid = ratios &lt; ratio_threshold
+matches = np.column_stack((np.flatnonzero(valid), np.argsort(distances, axis=1)[valid, 0]))</code></pre>
+
+    <figure class="feature md">
+      <img src="out/b3_ratio_hist.jpg" alt="A histogram of the ratio of first to second nearest-neighbor squared distance for the 500 features of gateway_middle. Most features are piled up between 0.85 and 1.0; a long thin tail extends down to about 0.1. A red line marks the threshold at 0.7.">
+      <figcaption>The ratio for all 500 gateway_middle features matched against gateway_top. The red line is the 0.7 threshold.</figcaption>
+    </figure>
+
+    <p>
+      Most features have a ratio near 1 &mdash; their best and second-best candidates are about equally good,
+      so neither can be trusted &mdash; and only a long tail falls below the threshold. Of 500 features, 126
+      survive.
+    </p>
+
+    <figure class="feature lg">
+      <img src="out/b3_matches.jpg" alt="gateway_middle on the left and gateway_top on the right, with 126 yellow lines joining matched red points. Most lines run parallel, down and to the right, between the same window frames and lettering in both frames; a few lines cross the others at steep angles.">
+      <figcaption>The 126 matches between gateway_middle and gateway_top that pass the ratio test.</figcaption>
+    </figure>
+
+    <div class="reflection">
+      <p>
+        Most lines run parallel: the camera tilted up between the two shots, so every true match moves down by
+        roughly the same amount. The handful of lines that cut across the others are mistakes the ratio test let through,
+        typically one window corner matched to a similar one a bay over. A least-squares homography would be
+        pulled badly off by even a few of them, since a squared error weights a wrong match hundreds of pixels
+        away very heavily. Removing them is RANSAC&rsquo;s job.
+      </p>
+    </div>
+  </section>
+
+  <section class="section" id="b-ransac">
+    <span class="eyebrow">Part B &middot; B.4</span>
+    <h2>RANSAC for Robust Homographies</h2>
+    <p class="section-intro">
+      RANSAC fits the homography to random minimal subsets and keeps the one that the most matches agree
+      with. A homography has eight unknowns, so four matches determine it exactly; if all four are correct,
+      every other correct match will agree with it to within a pixel or two, while the wrong matches scatter.
+    </p>
+
+    <ol class="steps">
+      <li><strong>Sample.</strong> Pick 4 matches at random and compute the exact homography with
+        <code>computeH</code> from Part A.</li>
+      <li><strong>Score.</strong> Map every match&rsquo;s first point through that <var>H</var>. A match is an
+        inlier if it lands within <var>&epsilon;</var>&nbsp;=&nbsp;2&nbsp;px of its partner.</li>
+      <li><strong>Repeat.</strong> 2,000 times, keeping the largest inlier set.</li>
+      <li><strong>Refit.</strong> Least squares on all inliers of the best set, which averages out the
+        small errors of each point the way extra hand-picked points did in Part A.</li>
+    </ol>
+
+    <pre class="code-block"><code>def ransac_homography(pts1, pts2, n_iters=2000, eps=2.0, seed=0):
+    rng = np.random.default_rng(seed)
+    pts1_h = np.column_stack([pts1, np.ones(len(pts1))])
+    best_inliers = np.zeros(len(pts1), dtype=bool)
+    for _ in range(n_iters):
+        sample = rng.choice(len(pts1), 4, replace=False)
+        H = computeH(pts1[sample], pts2[sample])
+        projected = pts1_h @ H.T
+        projected = projected[:, :2] / projected[:, 2:]
+        inliers = np.linalg.norm(projected - pts2, axis=1) &lt; eps
+        if inliers.sum() &gt; best_inliers.sum():
+            best_inliers = inliers
+    return computeH(pts1[best_inliers], pts2[best_inliers]), best_inliers</code></pre>
+
+    <p>
+      <strong>How many iterations?</strong> If a fraction <var>w</var> of the matches are inliers, a random
+      sample of 4 is all-inlier with probability about <var>w</var><sup>4</sup>, and <var>N</var> samples all
+      miss with probability (1&nbsp;&minus;&nbsp;<var>w</var><sup>4</sup>)<sup><var>N</var></sup>. The
+      hardest pair below, inner_right, has <var>w</var>&nbsp;=&nbsp;33/119&nbsp;&asymp;&nbsp;0.28, so
+      <var>w</var><sup>4</sup>&nbsp;&asymp;&nbsp;0.006: about 1,170 iterations reach 99.9% confidence, and
+      2,000 iterations miss with probability under 10<sup>&minus;5</sup>. For outer_left, with 85% inliers,
+      ten iterations would do.
+    </p>
+
+    <h3 class="subhead">Inliers and outliers</h3>
+    <p>
+      For each frame, the matches against its reference frame, colored by RANSAC&rsquo;s verdict.
+    </p>
+    <div class="compare">
+      <figure>
+        <img src="out/b4_outer_left_ransac.jpg" alt="outer_left and outer_mid side by side, joined by many parallel green lines on the building, tree and bench, and a few red lines crossing at other angles: 161 inliers and 29 outliers.">
+        <figcaption>outer_left &rarr; outer_mid: 161 of 190 matches are inliers</figcaption>
+      </figure>
+      <figure>
+        <img src="out/b4_outer_right_ransac.jpg" alt="outer_right and outer_mid side by side, joined by parallel green lines on the glass facade and tree, with red lines scattered among them: 93 inliers and 43 outliers.">
+        <figcaption>outer_right &rarr; outer_mid: 93 of 136</figcaption>
+      </figure>
+    </div>
+    <div class="compare">
+      <figure>
+        <img src="out/b4_inner_left_ransac.jpg" alt="inner_left and inner_mid side by side. Green inlier lines run across the balconies and the wood-paneled wall; many red outlier lines criss-cross the image, especially on the repeating railings and the skylight: 35 inliers and 85 outliers.">
+        <figcaption>inner_left &rarr; inner_mid: 35 of 120</figcaption>
+      </figure>
+      <figure>
+        <img src="out/b4_inner_right_ransac.jpg" alt="inner_right and inner_mid side by side. Green inlier lines are concentrated on the balconies and the wood-paneled wall in the middle of the frame; red outlier lines criss-cross everywhere, including all of the matches on the skylight and all but one on the floor railing: 33 inliers and 86 outliers.">
+        <figcaption>inner_right &rarr; inner_mid: 33 of 119</figcaption>
+      </figure>
+    </div>
+    <div class="compare">
+      <figure>
+        <img src="out/b4_gateway_bottom_ransac.jpg" alt="gateway_bottom and gateway_middle side by side, joined by parallel green lines on the window frames and the soffit, with a few red lines crossing them: 71 inliers and 29 outliers.">
+        <figcaption>gateway_bottom &rarr; gateway_middle: 71 of 100</figcaption>
+      </figure>
+      <figure>
+        <img src="out/b4_gateway_top_ransac.jpg" alt="gateway_top and gateway_middle side by side, joined by parallel green lines on the window frames and lettering, with red lines crossing them: 59 inliers and 75 outliers.">
+        <figcaption>gateway_top &rarr; gateway_middle: 59 of 134</figcaption>
+      </figure>
+    </div>
+
+    <p>
+      The atrium is by far the hardest set: only 28&ndash;29% of its matches are inliers. Its railings, balcony
+      bars and skylight panes repeat almost perfectly, so many descriptors have a near-identical twin a few bars
+      over, and the ratio test lets some of those through. RANSAC still finds the right model because the wrong
+      matches disagree with each other, while the right ones all agree.
+    </p>
+
+    <h3 class="subhead">Automatic vs. manual homographies</h3>
+    <p>
+      Each homography fits its own points best, so I measured both on both sets of points: the RANSAC inliers,
+      and the points I clicked in Part A. The last column is the largest distance between where the two
+      homographies send the four corners of the frame.
+    </p>
+    <div class="table-wrap">
+      <table class="data">
+        <tr><th>Frame &rarr; reference</th><th>Matches</th><th>Inliers</th><th>Error on inliers<br>(auto&nbsp;/&nbsp;manual&nbsp;<var>H</var>)</th><th>Error on clicked points<br>(auto&nbsp;/&nbsp;manual&nbsp;<var>H</var>)</th><th>Corner disagreement</th></tr>
+        <tr><td>outer_left</td><td>190</td><td>161 (85%)</td><td>0.74 / 0.84&nbsp;px</td><td>0.56 / 0.36&nbsp;px</td><td>2.9&nbsp;px</td></tr>
+        <tr><td>outer_right</td><td>136</td><td>93 (68%)</td><td>0.72 / 0.80&nbsp;px</td><td>0.61 / 0.48&nbsp;px</td><td>6.2&nbsp;px</td></tr>
+        <tr><td>inner_left</td><td>120</td><td>35 (29%)</td><td>0.75 / 1.03&nbsp;px</td><td>0.74 / 0.21&nbsp;px</td><td>5.9&nbsp;px</td></tr>
+        <tr><td>inner_right</td><td>119</td><td>33 (28%)</td><td>0.63 / 1.20&nbsp;px</td><td>2.31 / 0.41&nbsp;px</td><td>41.5&nbsp;px</td></tr>
+        <tr><td>gateway_bottom</td><td>100</td><td>71 (71%)</td><td>0.79 / 1.21&nbsp;px</td><td>0.69 / 0.25&nbsp;px</td><td>32.8&nbsp;px</td></tr>
+        <tr><td>gateway_top</td><td>134</td><td>59 (44%)</td><td>0.83 / 0.98&nbsp;px</td><td>0.78 / 0.38&nbsp;px</td><td>1.6&nbsp;px</td></tr>
+      </table>
+    </div>
+    <p>
+      Errors are mean reprojection distances in the reference frame. On five of the six pairs both
+      homographies fit both sets of points to about a pixel (1.2&nbsp;px at worst), so the automatic pipeline
+      recovers what I clicked. The exception is inner_right: the automatic <var>H</var> misses my clicked points by 2.3&nbsp;px on
+      average, and the two disagree by 41&nbsp;px at a corner of the frame. The mosaics below show what that
+      means in practice.
+    </p>
+  </section>
+
+  <section class="section" id="b-mosaics">
+    <span class="eyebrow">Part B &middot; B.4</span>
+    <h2>Automatic Mosaics</h2>
+    <p class="section-intro">
+      The automatic homographies go through exactly the same canvas sizing, bilinear warping and two-band
+      blending as Part A. Left: the Part A mosaic from hand-picked points. Right: the automatic one.
+    </p>
+
+    <h3>Mosaic 1 &mdash; Outer courtyard</h3>
+    <div class="compare">
+      <figure>
+        <img src="out/a4_outer_mosaic.jpg" alt="The outer courtyard mosaic built from hand-picked correspondences: the glass building curving around a lawn, the tree in the middle and the wooden bench in front.">
+        <figcaption>Manual (Part A), 1563&times;1342</figcaption>
+      </figure>
+      <figure>
+        <img src="out/b4_outer_mosaic.jpg" alt="The outer courtyard mosaic built from automatic correspondences: indistinguishable from the manual one, with the same seamless facade, tree and bench.">
+        <figcaption>Automatic, 1565&times;1346</figcaption>
+      </figure>
+    </div>
+    <div class="reflection">
+      <p>
+        The easiest set for both methods: a richly textured scene, and 85% and 68% inliers. The two homographies
+        disagree by at most 6&nbsp;px at a frame corner, and the mosaics cannot be told apart.
+      </p>
+    </div>
+
+    <h3 class="subhead">Mosaic 2 &mdash; Inner atrium</h3>
+    <div class="compare">
+      <figure>
+        <img src="out/a4_inner_mosaic.jpg" alt="The inner atrium mosaic built from hand-picked correspondences: curved white balconies around a skylight, a wood-paneled wall and a circular railing below.">
+        <figcaption>Manual (Part A), 1720&times;1390</figcaption>
+      </figure>
+      <figure>
+        <img src="out/b4_inner_mosaic.jpg" alt="The inner atrium mosaic built from automatic correspondences: the same balconies, skylight and railing, with a slightly different outline at the right edge.">
+        <figcaption>Automatic, 1748&times;1414</figcaption>
+      </figure>
+    </div>
+
+    <p>
+      At page size the two look the same, but inner_right is where the homographies disagreed most, so I cropped
+      the same two regions of the overlap between inner_right and inner_mid from both mosaics.
+    </p>
+    <figure class="feature lg">
+      <img src="out/b4_inner_crops.jpg" alt="Four crops in a two-by-two grid. Top row, the skylight and upper balcony: the manual mosaic is continuous, while the automatic one shows a break in the skylight frame and the balcony railing where the frames meet. Bottom row, the floor railing: the manual mosaic shows a kink in the railing's top rail, while the automatic one is continuous.">
+      <figcaption>Same regions of the inner mosaic. Top: the skylight and upper balcony. Bottom: the floor railing. Left: manual. Right: automatic.</figcaption>
+    </figure>
+    <div class="reflection">
+      <p>
+        Neither one wins everywhere. On the floor railing (bottom) the manual mosaic has a kink in the top rail where
+        the frames meet, and the automatic one is continuous. At the skylight (top) it is the other way around: the
+        automatic mosaic breaks the skylight frame and the balcony railing. The inlier plot above explains why.
+        All but one of the 33 RANSAC inliers for inner_right lie between rows 300 and 775 of the frame, on the
+        balconies and the paneled wall just above the railing; the skylight and the railing are made of repeating
+        bars whose matches are ambiguous and get rejected. So the automatic homography has nothing to anchor it
+        above row 300 and extrapolates to the skylight, where I had clicked two points. Near the railing it is the
+        other way around: about twenty inliers sit on the wall directly above it, while my three clicked points
+        there carry a pixel or so of clicking error each, which is enough to kink a long straight rail. Each
+        mosaic is right where its points are densest.
+      </p>
+    </div>
+
+    <h3 class="subhead">Mosaic 3 &mdash; Gateway</h3>
+    <div class="compare">
+      <figure>
+        <img src="out/a4_gateway_mosaic.jpg" alt="The gateway mosaic built from hand-picked correspondences: plaza and entrance at the bottom, the curved facade with the lettered sign, and the upper floors at the top, in an hourglass-shaped outline.">
+        <figcaption>Manual (Part A), 1095&times;2073</figcaption>
+      </figure>
+      <figure>
+        <img src="out/b4_gateway_mosaic.jpg" alt="The gateway mosaic built from automatic correspondences: the same plaza, facade, sign and upper floors, with a nearly identical hourglass outline.">
+        <figcaption>Automatic, 1094&times;2096</figcaption>
+      </figure>
+    </div>
+    <div class="reflection">
+      <p>
+        The two are nearly identical, including the lettering in the overlap of the middle and top frames. The
+        33&nbsp;px corner disagreement for gateway_bottom is at the bottom edge of the plaza, which the middle frame
+        does not see at all, so neither homography is checked there; at the RANSAC inliers, which cover the overlap,
+        the two agree to 0.9&nbsp;px on average and 2.1&nbsp;px at most.
+      </p>
+    </div>
+
+    <div class="reflection takeaway" id="takeaway">
+      <p>
+        <strong>What I took away.</strong> The most striking part was how little the matcher has to get right on its
+        own. The ratio test passes matches of which a third or fewer are correct in the atrium, and RANSAC still
+        recovers a homography as good as my careful clicking, simply because correct matches agree with each other
+        and wrong ones do not. The comparison also changed how I think about accuracy: neither method is
+        uniformly better, and both are right exactly where their points are. A homography is only as trustworthy as
+        the spread of the points it is fitted to &mdash; which is the same lesson as ANMS, learned again at the other end
+        of the pipeline.
+      </p>
+    </div>
+    <p class="fallback-link">
+      Project handout and starter notes by the CS&nbsp;180 staff:
+      <a href="https://cal-cs180.github.io/fa26/hw/proj3/partB.html" target="_blank" rel="noopener">Feature Matching for Autostitching, Part B</a>.
+      Method after Brown, Szeliski and Winder, &ldquo;Multi-Image Matching using Multi-Scale Oriented Patches&rdquo; (CVPR 2005).
     </p>
   </section>
 
